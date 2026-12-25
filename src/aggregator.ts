@@ -4,7 +4,34 @@ const nextTick = typeof process !== 'undefined' && typeof process.nextTick === '
     ? process.nextTick.bind( process )
     : queueMicrotask;
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const nowMs = () => performance.now();
 const EMPTY_OBJ: Record<any, any> = Object.create( null );
+const EMPTY_ARGS: any[] = [];
+
+const isThenable = ( value: any ): value is PromiseLike<any> =>
+    value !== null && ( typeof value === 'object' || typeof value === 'function' ) && typeof value.then === 'function';
+
+const serializeArgs = ( args: any[]): string =>
+{
+    if( args.length === 1 )
+    {
+        const a = args[0];
+        const t = typeof a;
+
+        if( t === 'string' ){ return 's' + a }
+
+        if( t === 'number' ){ return 'n' + a }
+
+        if( t === 'boolean' ){ return a ? 't' : 'f' }
+
+        if( a === undefined ){ return 'u' }
+
+        if( a === null ){ return 'z' }
+    }
+
+    return objectStringify( args );
+};
 
 const setKey = ( target: Record<any, any>, key: any, value: any ) =>
 {
@@ -59,6 +86,13 @@ type Aggregate<ID> =
         done?       : () => void
     };
 
+type PendingGroup<ID> =
+    {
+        aggregates : Set<Aggregate<ID>>
+        single     : Aggregate<ID> | undefined
+        keyIndex   : Map<any, Aggregate<ID>> | undefined
+    };
+
 export type AggregatorOptions<ID = any> =
     {
         limit?       : number
@@ -73,7 +107,9 @@ export default class Aggregator<ID, V>
 {
     #callback           : AggregatorCallback<ID, V>;
     #aggregates         : Map<string, Aggregate<ID>> = new Map();
-    #pending_aggregates : Map<string, Set<Aggregate<ID>>> = new Map();
+    #pending_aggregates : Map<string, PendingGroup<ID>> = new Map();
+    #defaultAggregate   : Aggregate<ID> | undefined;
+    #defaultPending     : PendingGroup<ID> | undefined;
     #aggregating = false;
     #paused = false;
     #flushId = 0;
@@ -92,9 +128,14 @@ export default class Aggregator<ID, V>
             throw new RangeError( 'Aggregator limit must be a positive integer or Infinity' );
         }
 
-        if( options?.timeout !== undefined && !( options.timeout >= 0 ))
+        if( options?.timeout !== undefined && ( !Number.isFinite( options.timeout ) || options.timeout < 0 ))
         {
-            throw new RangeError( 'Aggregator timeout must be a non-negative number' );
+            throw new RangeError( 'Aggregator timeout must be a finite non-negative number' );
+        }
+
+        if( options?.delay !== undefined && !Number.isFinite( options.delay ))
+        {
+            throw new RangeError( 'Aggregator delay must be a finite number' );
         }
 
         this.#callback = callback;
@@ -133,7 +174,7 @@ export default class Aggregator<ID, V>
 
     #queue_timeout( aggregate: Aggregate<ID> )
     {
-        const deadline = Date.now() + this.#timeout!;
+        const deadline = nowMs() + this.#timeout!;
 
         this.#timeoutQueue.set( aggregate, deadline );
 
@@ -145,7 +186,8 @@ export default class Aggregator<ID, V>
         if( this.#timeoutTimer !== undefined || this.#timeoutQueue.size === 0 ){ return }
 
         const nextDeadline = this.#timeoutQueue.values().next().value!;
-        const delay = Math.max( 0, nextDeadline - Date.now());
+        const remaining = nextDeadline - nowMs();
+        const delay = remaining <= 0 ? 0 : Math.min( MAX_TIMEOUT_MS, Math.ceil( remaining ));
 
         this.#timeoutTimer = setTimeout(() => this.#dispatch_timeouts(), delay );
     }
@@ -154,16 +196,108 @@ export default class Aggregator<ID, V>
     {
         this.#timeoutTimer = undefined;
 
-        const now = Date.now();
+        const now = nowMs();
 
         for( const [ aggregate, deadline ] of this.#timeoutQueue )
         {
-            if( deadline > now + 4 ){ break }
+            if( deadline > now ){ break }
 
             this.#reject( aggregate, new Error( `Timeout of ${ this.#timeout }ms exceeded` ));
         }
 
         this.#schedule_timeout();
+    }
+
+    #add_pending( aggregate: Aggregate<ID> )
+    {
+        const id = aggregate.id;
+        const isDefault = id === '';
+        let group = isDefault ? this.#defaultPending : this.#pending_aggregates.get( id );
+
+        if( !group )
+        {
+            group = { aggregates : new Set([ aggregate ]), single : aggregate, keyIndex : undefined };
+            this.#pending_aggregates.set( id, group );
+
+            if( isDefault ){ this.#defaultPending = group }
+
+            return;
+        }
+
+        group.aggregates.add( aggregate );
+        group.single = undefined;
+
+        if( group.keyIndex !== undefined )
+        {
+            for( const k of aggregate.ids.keys())
+            {
+                group.keyIndex.set( k, aggregate );
+            }
+        }
+    }
+
+    #remove_pending( aggregate: Aggregate<ID> )
+    {
+        const id = aggregate.id;
+        const isDefault = id === '';
+        const group = isDefault ? this.#defaultPending : this.#pending_aggregates.get( id );
+
+        if( !group ){ return }
+
+        group.aggregates.delete( aggregate );
+
+        if( group.aggregates.size === 0 )
+        {
+            this.#pending_aggregates.delete( id );
+
+            if( isDefault ){ this.#defaultPending = undefined }
+
+            return;
+        }
+
+        if( group.keyIndex !== undefined )
+        {
+            for( const k of aggregate.ids.keys())
+            {
+                if( group.keyIndex.get( k ) === aggregate )
+                {
+                    group.keyIndex.delete( k );
+                }
+            }
+        }
+
+        if( group.aggregates.size === 1 )
+        {
+            group.single = group.aggregates.values().next().value;
+            group.keyIndex = undefined;
+        }
+    }
+
+    #find_pending( group: PendingGroup<ID>, key: any ): Aggregate<ID> | undefined
+    {
+        if( group.single !== undefined )
+        {
+            return group.single.ids.has( key ) ? group.single : undefined;
+        }
+
+        let keyIndex = group.keyIndex;
+
+        if( keyIndex === undefined )
+        {
+            keyIndex = new Map();
+
+            for( const agg of group.aggregates )
+            {
+                for( const k of agg.ids.keys())
+                {
+                    keyIndex.set( k, agg );
+                }
+            }
+
+            group.keyIndex = keyIndex;
+        }
+
+        return keyIndex.get( key );
     }
 
     #complete( aggregate: Aggregate<ID> )
@@ -180,6 +314,8 @@ export default class Aggregator<ID, V>
         {
             this.#aggregates.delete( aggregate.id );
 
+            if( aggregate.id === '' ){ this.#defaultAggregate = undefined }
+
             if( this.#aggregates.size === 0 && this.#aggregating )
             {
                 if( this.#timer !== undefined )
@@ -193,14 +329,7 @@ export default class Aggregator<ID, V>
             }
         }
 
-        const pending = this.#pending_aggregates.get( aggregate.id );
-
-        if( pending )
-        {
-            pending.delete( aggregate );
-
-            ( !pending.size ) && this.#pending_aggregates.delete( aggregate.id );
-        }
+        this.#remove_pending( aggregate );
 
         aggregate.done?.();
     }
@@ -220,6 +349,7 @@ export default class Aggregator<ID, V>
     #resolve( aggregate: Aggregate<ID>, result: any )
     {
         const isArray = Array.isArray( result );
+        const isNullProto = !isArray && Object.getPrototypeOf( result ) === null;
         const calls = aggregate.calls;
 
         for( let c = 0; c < calls.length; c++ )
@@ -238,7 +368,7 @@ export default class Aggregator<ID, V>
                     const key = keys[i];
                     const val = isArray
                         ? result[aggregate.ids.get( key )!]
-                        : ( Object.hasOwn( result, key ) ? result[key] : undefined );
+                        : (( isNullProto || Object.hasOwn( result, key )) ? result[key] : undefined );
 
                     if( val instanceof Error ){ hasError = true }
 
@@ -265,7 +395,7 @@ export default class Aggregator<ID, V>
                 const key = call.key;
                 const value = isArray
                     ? result[call.idx]
-                    : ( Object.hasOwn( result, key ) ? result[key] : undefined );
+                    : (( isNullProto || Object.hasOwn( result, key )) ? result[key] : undefined );
 
                 value instanceof Error ? call.reject( value ) : call.resolve( value );
             }
@@ -274,84 +404,161 @@ export default class Aggregator<ID, V>
         this.#complete( aggregate );
     }
 
-    #execute_aggregate( aggregate: Aggregate<ID> )
+    #merge_and_resolve_chunks( aggregate: Aggregate<ID>, chunkResults: any[], totalLen: number )
     {
-        const ids = aggregate.list;
+        const limit = this.#limit;
+        const chunkCount = chunkResults.length;
+        let allArrays = true;
 
-        if( ids.length <= this.#limit )
+        for( let i = 0; i < chunkCount; i++ )
         {
-            let promise: Promise<any>;
-
-            try
+            if( !Array.isArray( chunkResults[i]))
             {
-                const res = aggregate.args.length
-                    ? this.#callback( ids, ...aggregate.args )
-                    : this.#callback( ids );
-
-                promise = res instanceof Promise ? res : Promise.resolve( res );
+                allArrays = false;
+                break;
             }
-            catch( err )
+        }
+
+        if( allArrays )
+        {
+            const combined = new Array( totalLen );
+
+            for( let i = 0; i < chunkCount; i++ )
             {
-                promise = Promise.reject( err );
+                const chunkResult = chunkResults[i] as any[];
+                const offset = i * limit;
+                const len = Math.min( limit, totalLen - offset );
+
+                for( let j = 0; j < len; j++ )
+                {
+                    combined[offset + j] = chunkResult[j];
+                }
             }
 
-            promise.then(
-                chunkResult => this.#resolve( aggregate, chunkResult && typeof chunkResult === 'object' ? chunkResult : EMPTY_OBJ ),
-                err => this.#reject( aggregate, err )
-            );
+            this.#resolve( aggregate, combined );
 
             return;
         }
 
-        const chunks: ID[][] = [];
+        const combined: Record<any, any> = Object.create( null );
+        let keys: any[] | undefined;
 
-        for( let i = 0; i < ids.length; i += this.#limit )
+        for( let i = 0; i < chunkCount; i++ )
         {
-            chunks.push( ids.slice( i, i + this.#limit ));
+            const chunkResult = chunkResults[i];
+
+            if( Array.isArray( chunkResult ))
+            {
+                keys ??= [ ...aggregate.ids.keys() ];
+
+                const offset = i * limit;
+                const len = Math.min( limit, totalLen - offset );
+
+                for( let j = 0; j < len; j++ )
+                {
+                    combined[keys[offset + j]] = chunkResult[j];
+                }
+            }
+            else if( chunkResult && typeof chunkResult === 'object' )
+            {
+                Object.assign( combined, chunkResult );
+            }
         }
 
-        Promise.all( chunks.map( chunk =>
+        this.#resolve( aggregate, combined );
+    }
+
+    #execute_aggregate( aggregate: Aggregate<ID> )
+    {
+        const ids = aggregate.list;
+        const limit = this.#limit;
+
+        if( ids.length <= limit )
         {
+            let res: any;
+
             try
             {
-                const result = this.#callback( chunk, ...aggregate.args );
-
-                return result instanceof Promise ? result : Promise.resolve( result );
+                res = aggregate.args.length
+                    ? this.#callback( ids, ...aggregate.args )
+                    : this.#callback( ids );
             }
-            catch( err ){ return Promise.reject( err ) }
-        }))
-            .then(
-                chunkResults =>
+            catch( err )
+            {
+                this.#reject( aggregate, err );
+
+                return;
+            }
+
+            if( isThenable( res ))
+            {
+                const promise = res instanceof Promise ? res : Promise.resolve( res );
+
+                promise.then(
+                    chunkResult => this.#resolve( aggregate, chunkResult && typeof chunkResult === 'object' ? chunkResult : EMPTY_OBJ ),
+                    err => this.#reject( aggregate, err )
+                );
+
+                return;
+            }
+
+            this.#resolve( aggregate, res && typeof res === 'object' ? res : EMPTY_OBJ );
+
+            return;
+        }
+
+        const totalLen = ids.length;
+        const chunkCount = Math.ceil( totalLen / limit );
+        const results = new Array( chunkCount );
+        const args = aggregate.args;
+        const hasArgs = args.length > 0;
+        let hasPromise = false;
+
+        for( let i = 0; i < chunkCount; i++ )
+        {
+            const offset = i * limit;
+            const chunk = ids.slice( offset, offset + limit );
+
+            try
+            {
+                const res = hasArgs
+                    ? this.#callback( chunk, ...args )
+                    : this.#callback( chunk );
+
+                if( isThenable( res ))
                 {
-                    const combined: Record<any, any> = Object.create( null );
-                    let keys: any[] | undefined;
+                    hasPromise = true;
+                    results[i] = res instanceof Promise ? res : Promise.resolve( res );
+                }
+                else
+                {
+                    results[i] = res;
+                }
+            }
+            catch( err )
+            {
+                if( !hasPromise )
+                {
+                    this.#reject( aggregate, err );
 
-                    for( let i = 0; i < chunks.length; i++ )
-                    {
-                        const chunkResult = chunkResults[i];
+                    return;
+                }
 
-                        if( Array.isArray( chunkResult ))
-                        {
-                            keys ??= [ ...aggregate.ids.keys() ];
+                results[i] = Promise.reject( err );
+            }
+        }
 
-                            const offset = i * this.#limit;
-                            const len = chunks[i].length;
+        if( !hasPromise )
+        {
+            this.#merge_and_resolve_chunks( aggregate, results, totalLen );
 
-                            for( let j = 0; j < len; j++ )
-                            {
-                                combined[keys[offset + j]] = chunkResult[j];
-                            }
-                        }
-                        else if( chunkResult && typeof chunkResult === 'object' )
-                        {
-                            Object.assign( combined, chunkResult );
-                        }
-                    }
+            return;
+        }
 
-                    this.#resolve( aggregate, combined );
-                },
-                err => this.#reject( aggregate, err )
-            );
+        Promise.all( results ).then(
+            chunkResults => this.#merge_and_resolve_chunks( aggregate, chunkResults, totalLen ),
+            err => this.#reject( aggregate, err )
+        );
     }
 
     #aggregated_calls()
@@ -359,6 +566,20 @@ export default class Aggregator<ID, V>
         this.#aggregating = false;
         this.#timer = undefined;
         this.#flushId++;
+        this.#defaultAggregate = undefined;
+
+        const size = this.#aggregates.size;
+
+        if( size === 1 )
+        {
+            const only = this.#aggregates.values().next().value!;
+
+            this.#aggregates.clear();
+            this.#add_pending( only );
+            this.#execute_aggregate( only );
+
+            return;
+        }
 
         const aggregates = [ ...this.#aggregates.values() ];
 
@@ -367,15 +588,8 @@ export default class Aggregator<ID, V>
         for( let i = 0; i < aggregates.length; i++ )
         {
             const aggregate = aggregates[i];
-            let pending = this.#pending_aggregates.get( aggregate.id );
 
-            if( !pending )
-            {
-                this.#pending_aggregates.set( aggregate.id, pending = new Set());
-            }
-
-            pending.add( aggregate );
-
+            this.#add_pending( aggregate );
             this.#execute_aggregate( aggregate );
         }
     }
@@ -388,7 +602,7 @@ export default class Aggregator<ID, V>
 
         if( this.#delay > 0 )
         {
-            this.#timer = setTimeout(() => this.#aggregated_calls(), this.#delay );
+            this.#timer = setTimeout(() => this.#aggregated_calls(), Math.min( MAX_TIMEOUT_MS, this.#delay ));
         }
         else
         {
@@ -406,6 +620,25 @@ export default class Aggregator<ID, V>
 
     #get_or_create_aggregate( aggregateID: string, args: any[])
     {
+        if( aggregateID === '' )
+        {
+            let aggregate = this.#defaultAggregate;
+
+            if( aggregate === undefined )
+            {
+                aggregate = { id : '', ids : new Map(), list : [], args : EMPTY_ARGS, calls : [] };
+                this.#defaultAggregate = aggregate;
+                this.#aggregates.set( '', aggregate );
+
+                if( this.#timeout !== undefined )
+                {
+                    this.#queue_timeout( aggregate );
+                }
+            }
+
+            return aggregate;
+        }
+
         let aggregate = this.#aggregates.get( aggregateID );
 
         if( aggregate === undefined )
@@ -441,11 +674,13 @@ export default class Aggregator<ID, V>
     {
         if( Array.isArray( ids ) && !ids.length ){ return Promise.resolve([]) }
 
-        const aggregateID = args.length ? objectStringify( args ) : '';
-
         return new Promise(( resolve, reject ) =>
         {
-            const pending = this.#pending_aggregates.get( aggregateID );
+            const hasArgs = args.length > 0;
+            const aggregateID = hasArgs ? serializeArgs( args ) : '';
+            const pending = hasArgs
+                ? ( this.#pending_aggregates.size > 0 ? this.#pending_aggregates.get( aggregateID ) : undefined )
+                : this.#defaultPending;
 
             if( Array.isArray( ids ))
             {
@@ -465,77 +700,104 @@ export default class Aggregator<ID, V>
 
                 if( pending !== undefined )
                 {
-                    const unique = new Map<any, ID>();
-                    const matches: { aggregate : Aggregate<ID>, keys : any[] }[] = [];
+                    let matchMap: Map<Aggregate<ID>, any[]> | undefined;
+                    let seenMatched: Set<any> | undefined;
+                    let uniqueRemaining: Map<any, ID> | undefined;
 
                     for( let i = 0; i < ids.length; i++ )
                     {
-                        unique.set( keys[i], ids[i]);
-                    }
+                        const key = keys[i];
+                        const matchedAgg = this.#find_pending( pending, key );
 
-                    for( const aggregate of pending )
-                    {
-                        const matchedKeys: any[] = [];
-
-                        for( const key of unique.keys())
+                        if( matchedAgg !== undefined )
                         {
-                            if( aggregate.ids.has( key ))
+                            if( matchMap === undefined )
                             {
-                                unique.delete( key );
-                                matchedKeys.push( key );
+                                matchMap = new Map();
+                                seenMatched = new Set();
+
+                                if( i > 0 )
+                                {
+                                    uniqueRemaining = new Map();
+
+                                    for( let j = 0; j < i; j++ )
+                                    {
+                                        uniqueRemaining.set( keys[j], ids[j]);
+                                    }
+                                }
+                            }
+
+                            if( !seenMatched!.has( key ))
+                            {
+                                seenMatched!.add( key );
+                                let list = matchMap.get( matchedAgg );
+
+                                if( list === undefined )
+                                {
+                                    matchMap.set( matchedAgg, list = []);
+                                }
+
+                                list.push( key );
                             }
                         }
-
-                        if( matchedKeys.length > 0 )
+                        else if( matchMap !== undefined )
                         {
-                            matches.push({ aggregate, keys : matchedKeys });
+                            ( uniqueRemaining ??= new Map()).set( key, ids[i]);
                         }
                     }
 
-                    if( matches.length > 0 )
+                    if( matchMap !== undefined )
                     {
-                        const result: Record<any, any> = Object.create( null );
+                        const remainingCount = uniqueRemaining !== undefined ? uniqueRemaining.size : 0;
+                        const result = new Map<any, any>();
+                        const failedKeys = new Map<any, any>();
                         const original_resolve = resolve, original_reject = reject, original_keys = keys;
-                        let pendingCount = matches.length + ( unique.size > 0 ? 1 : 0 );
+                        let pendingCount = matchMap.size + ( remainingCount > 0 ? 1 : 0 );
 
                         const done = () =>
                         {
                             if( --pendingCount > 0 ){ return }
 
                             const len = original_keys.length;
-                            const values = new Array( len );
-                            let hasError = false;
 
-                            for( let i = 0; i < len; i++ )
-                            {
-                                const val = result[original_keys[i]];
-
-                                if( val instanceof Error ){ hasError = true }
-
-                                values[i] = val;
-                            }
-
-                            if( hasError )
+                            if( failedKeys.size > 0 )
                             {
                                 const errors: Record<any, Error> = {}, resolved: Record<any, any> = {};
 
                                 for( let i = 0; i < len; i++ )
                                 {
-                                    const val = values[i];
+                                    const key = original_keys[i];
 
-                                    setKey( val instanceof Error ? errors : resolved, original_keys[i], val );
+                                    if( failedKeys.has( key ))
+                                    {
+                                        setKey( errors, key, failedKeys.get( key ));
+                                    }
+                                    else
+                                    {
+                                        setKey( resolved, key, result.get( key ));
+                                    }
                                 }
 
                                 original_reject( new AggregatorBatchError( errors, resolved ));
+
+                                return;
                             }
-                            else { original_resolve( values ) }
+
+                            const values = new Array( len );
+
+                            for( let i = 0; i < len; i++ )
+                            {
+                                values[i] = result.get( original_keys[i]);
+                            }
+
+                            original_resolve( values );
                         };
 
                         const recordResolved = ( batchKeys: any[], partialResult: any[]) =>
                         {
                             for( let i = 0; i < batchKeys.length; i++ )
                             {
-                                result[batchKeys[i]] = partialResult[i];
+                                result.set( batchKeys[i], partialResult[i]);
                             }
 
                             done();
@@ -549,25 +811,30 @@ export default class Aggregator<ID, V>
                                 {
                                     const key = batchKeys[i];
 
-                                    result[key] = Object.hasOwn( err.errors, key ) ? err.errors[key] : err.resolved[key];
+                                    if( Object.hasOwn( err.errors, key ))
+                                    {
+                                        failedKeys.set( key, err.errors[key]);
+                                    }
+                                    else
+                                    {
+                                        result.set( key, err.resolved[key]);
+                                    }
                                 }
                             }
                             else
                             {
                                 for( let i = 0; i < batchKeys.length; i++ )
                                 {
-                                    result[batchKeys[i]] = err;
+                                    failedKeys.set( batchKeys[i], err );
                                 }
                             }
 
                             done();
                         };
 
-                        for( let i = 0; i < matches.length; i++ )
+                        for( const [ matchedAgg, matchedKeys ] of matchMap )
                         {
-                            const { aggregate, keys : matchedKeys } = matches[i];
-
-                            aggregate.calls.push(
+                            matchedAgg.calls.push(
                                 {
                                     key     : undefined,
                                     idx     : -1,
@@ -577,15 +844,15 @@ export default class Aggregator<ID, V>
                                 });
                         }
 
-                        if( unique.size === 0 )
+                        if( remainingCount === 0 )
                         {
                             return;
                         }
 
-                        const remainingKeys = [ ...unique.keys() ];
-                        const aggregate = this.#get_or_create_aggregate( aggregateID, args );
+                        const remainingKeys = [ ...uniqueRemaining!.keys() ];
+                        const aggregate = this.#get_or_create_aggregate( aggregateID, hasArgs ? args : EMPTY_ARGS );
 
-                        for( const [ key, id ] of unique )
+                        for( const [ key, id ] of uniqueRemaining! )
                         {
                             this.#add_id( aggregate, key, id );
                         }
@@ -605,7 +872,7 @@ export default class Aggregator<ID, V>
                     }
                 }
 
-                const aggregate = this.#get_or_create_aggregate( aggregateID, args );
+                const aggregate = this.#get_or_create_aggregate( aggregateID, hasArgs ? args : EMPTY_ARGS );
 
                 for( let i = 0; i < ids.length; i++ )
                 {
@@ -623,20 +890,17 @@ export default class Aggregator<ID, V>
 
             if( pending !== undefined )
             {
-                for( const aggregate of pending )
+                const matchedAgg = this.#find_pending( pending, key );
+
+                if( matchedAgg !== undefined )
                 {
-                    const idx = aggregate.ids.get( key );
+                    matchedAgg.calls.push({ key, idx : matchedAgg.ids.get( key )!, keys : undefined, resolve, reject });
 
-                    if( idx !== undefined )
-                    {
-                        aggregate.calls.push({ key, idx, keys : undefined, resolve, reject });
-
-                        return;
-                    }
+                    return;
                 }
             }
 
-            const aggregate = this.#get_or_create_aggregate( aggregateID, args );
+            const aggregate = this.#get_or_create_aggregate( aggregateID, hasArgs ? args : EMPTY_ARGS );
             const idx = this.#add_id( aggregate, key, ids );
 
             aggregate.calls.push({ key, idx, keys : undefined, resolve : resolve as ( result: any ) => void, reject });
@@ -661,15 +925,20 @@ export default class Aggregator<ID, V>
 
             const promises: Promise<void>[] = [];
 
-            for( const set of this.#pending_aggregates.values())
+            for( const group of this.#pending_aggregates.values())
             {
-                for( const aggregate of set )
+                for( const aggregate of group.aggregates )
                 {
                     promises.push( aggregate.completion ??= new Promise<void>( resolve => { aggregate.done = resolve }));
                 }
             }
 
-            await Promise.all( promises );
+            if( promises.length > 0 )
+            {
+                await Promise.all( promises );
+            }
         }
     }
 }
+
+export { Aggregator };

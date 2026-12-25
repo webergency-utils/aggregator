@@ -2562,4 +2562,439 @@ describe( 'Aggregator — security, validation, and split-batch edge cases', () 
         expect( r2 ).toBe( 'val_b' );
         expect( callback ).toHaveBeenCalledTimes( 2 );
     });
+
+    it( 'should throw RangeError for non-finite timeout and delay options', () =>
+    {
+        // Arrange
+        const callback = vi.fn(() => ({}));
+
+        // Act & Assert
+        expect(() => new Aggregator( callback, { timeout : Infinity })).toThrow( RangeError );
+        expect(() => new Aggregator( callback, { timeout : -Infinity })).toThrow( RangeError );
+        expect(() => new Aggregator( callback, { delay : Infinity })).toThrow( RangeError );
+        expect(() => new Aggregator( callback, { delay : -Infinity })).toThrow( RangeError );
+        expect(() => new Aggregator( callback, { delay : NaN })).toThrow( RangeError );
+    });
+
+    it( 'should not prematurely reject a newer batch with a small timeout when an earlier batch times out', async () =>
+    {
+        // Arrange
+        let resolveSecond!: ( v: Record<string, string> ) => void;
+
+        const callback = vi.fn(( _ids: string[], group: string ) =>
+        {
+            if( group === 'g1' )
+            {
+                return new Promise<Record<string, string>>(() => {});
+            }
+
+            return new Promise<Record<string, string>>(( resolve ) => { resolveSecond = resolve });
+        });
+
+        const agg = new Aggregator<string, string>( callback, { timeout : 40 });
+
+        // Act
+        const p1 = agg.execute( 'a', 'g1' );
+        const p1Check = p1.catch( e => e );
+
+        await new Promise(( r ) => setTimeout( r, 38 ));
+
+        const p2 = agg.execute( 'b', 'g2' );
+        const p2Check = p2.catch( e => e );
+        const e1 = await p1Check;
+
+        resolveSecond({ b : 'ok_b' });
+
+        const r2 = await p2Check;
+
+        // Assert
+        expect( e1 ).toBeInstanceOf( Error );
+        expect( e1.message ).toBe( 'Timeout of 40ms exceeded' );
+        expect( r2 ).toBe( 'ok_b' );
+    });
+
+    it( 'should preserve object and mixed numeric/string keys in chunked array-returning callbacks', async () =>
+    {
+        // Arrange
+        const keyA = { id : 'a' };
+        const keyB = { id : 'b' };
+
+        const callback = vi.fn(( ids: any[]) =>
+        {
+            return ids.map(( id, i ) => typeof id === 'object' ? `obj_${ id.id }` : `val_${ typeof id }_${ id }_${ i }` );
+        });
+
+        const agg = new Aggregator<any, string>( callback, { limit : 2 });
+
+        // Act
+        const result = await agg.execute([ keyA, 1, '1', keyB ]);
+
+        // Assert
+        expect( callback ).toHaveBeenCalledTimes( 2 );
+        expect( result ).toStrictEqual([ 'obj_a', 'val_number_1_1', 'val_string_1_0', 'obj_b' ]);
+    });
+
+    it( 'should merge mixed array and object chunk results without throwing', async () =>
+    {
+        // Arrange
+        let callIdx = 0;
+
+        const callback = vi.fn(( ids: string[]) =>
+        {
+            callIdx++;
+
+            if( callIdx === 1 )
+            {
+                return ids.map( id => `arr_${ id }` );
+            }
+
+            return ids.reduce(( r, id ) => ({ ...r, [id] : `obj_${ id }` }), {} as Record<string, string> );
+        });
+
+        const agg = new Aggregator<string, string>( callback, { limit : 2 });
+
+        // Act
+        const result = await agg.execute([ 'a', 'b', 'c', 'd' ]);
+
+        // Assert
+        expect( callback ).toHaveBeenCalledTimes( 2 );
+        expect( result ).toStrictEqual([ 'arr_a', 'arr_b', 'obj_c', 'obj_d' ]);
+    });
+
+    it( 'should preserve distinct object and mixed numeric/string keys across split piggybacked array calls', async () =>
+    {
+        // Arrange
+        const keyA = { id : 'a' };
+        const keyB = { id : 'b' };
+        let resolveFirst!: ( v: string[]) => void;
+
+        const callback = vi.fn(( ids: any[]) =>
+        {
+            if( callback.mock.calls.length === 1 )
+            {
+                return new Promise<string[]>(( resolve ) => { resolveFirst = resolve });
+            }
+
+            return ids.map( id => typeof id === 'object' ? `new_obj_${ id.id }` : `new_${ typeof id }_${ id }` );
+        });
+
+        const agg = new Aggregator<any, string>( callback );
+
+        // Act
+        const p1 = agg.execute([ keyA, 1 ]);
+
+        await tick();
+
+        const p2 = agg.execute([ keyA, 1, '1', keyB ]);
+
+        await tick();
+
+        resolveFirst([ 'old_obj_a', 'old_number_1' ]);
+
+        const [ r1, r2 ] = await Promise.all([ p1, p2 ]);
+
+        // Assert
+        expect( r1 ).toStrictEqual([ 'old_obj_a', 'old_number_1' ]);
+        expect( r2 ).toStrictEqual([ 'old_obj_a', 'old_number_1', 'new_string_1', 'new_obj_b' ]);
+    });
+
+    it( 'should reject split piggybacked array calls when a sub-batch rejects with a non-Error value', async () =>
+    {
+        // Arrange
+        let rejectFirst!: ( err: any ) => void;
+
+        const callback = vi.fn(( ids: string[]) =>
+        {
+            if( callback.mock.calls.length === 1 )
+            {
+                return new Promise<Record<string, string>>(( _, reject ) => { rejectFirst = reject });
+            }
+
+            return ids.reduce(( r, id ) => ({ ...r, [id] : `ok_${ id }` }), {} as Record<string, string> );
+        });
+
+        const agg = new Aggregator<string, string>( callback );
+
+        // Act
+        const p1 = agg.execute( 'a' );
+        const p1Check = p1.catch( e => e );
+
+        await tick();
+
+        const p2 = agg.execute([ 'a', 'c' ]);
+        const p2Check = p2.catch( e => e );
+
+        rejectFirst( 'db down' );
+
+        const [ e1, e2 ] = await Promise.all([ p1Check, p2Check ]);
+
+        // Assert
+        expect( e1 ).toBe( 'db down' );
+        expect( e2 ).toBeInstanceOf( AggregatorBatchError );
+        expect( e2.errors ).toStrictEqual({ a : 'db down' });
+        expect( e2.resolved ).toStrictEqual({ c : 'ok_c' });
+    });
+
+    it( 'should reject full piggybacked array call when pending batch rejects with a non-Error value', async () =>
+    {
+        // Arrange
+        let rejectFirst!: ( err: any ) => void;
+
+        const callback = vi.fn(() =>
+        {
+            return new Promise<Record<string, string>>(( _, reject ) => { rejectFirst = reject });
+        });
+
+        const agg = new Aggregator<string, string>( callback );
+
+        // Act
+        const p1 = agg.execute([ 'a', 'b' ]);
+        const p1Check = p1.catch( e => e );
+
+        await tick();
+
+        const p2 = agg.execute([ 'a', 'b' ]);
+        const p2Check = p2.catch( e => e );
+
+        rejectFirst( 503 );
+
+        const [ e1, e2 ] = await Promise.all([ p1Check, p2Check ]);
+
+        // Assert
+        expect( e1 ).toBe( 503 );
+        expect( e2 ).toBeInstanceOf( AggregatorBatchError );
+        expect( e2.errors ).toStrictEqual({ a : 503, b : 503 });
+        expect( e2.resolved ).toStrictEqual({});
+    });
+
+    it( 'should return a rejected Promise when serializing extra args throws', async () =>
+    {
+        // Arrange
+        const boom = new Error( 'getter boom' );
+        const badArg = {};
+
+        Object.defineProperty( badArg, 'x', {
+            enumerable : true,
+            get() { throw boom }
+        });
+
+        const callback = vi.fn(() => ({}));
+        const agg = new Aggregator<string, any>( callback );
+
+        // Act
+        const result = await agg.execute( 'a', badArg ).catch( e => e );
+
+        // Assert
+        expect( result ).toBe( boom );
+        expect( callback ).toHaveBeenCalledTimes( 0 );
+    });
+
+    it( 'should isolate single primitive extra args without cross-type collisions', async () =>
+    {
+        // Arrange
+        const callback = vi.fn(( ids: string[], tag: any ) =>
+        {
+            const label = tag === null ? 'null' : ( tag === undefined ? 'undef' : `${ typeof tag }:${ String( tag ) }` );
+
+            return ids.reduce(( r, id ) => ({ ...r, [id] : `${ label }_${ id }` }), {} as Record<string, string> );
+        });
+
+        const agg = new Aggregator<string, string>( callback );
+
+        // Act
+        const results = await Promise.all([
+            agg.execute( 'x', '1' ),
+            agg.execute( 'x', 1 ),
+            agg.execute( 'x', 0 ),
+            agg.execute( 'x', -0 ),
+            agg.execute( 'x', true ),
+            agg.execute( 'x', false ),
+            agg.execute( 'x', 'true' ),
+            agg.execute( 'x', undefined ),
+            agg.execute( 'x', null ),
+            agg.execute( 'x', [ '1' ])
+        ]);
+
+        // Assert
+        expect( callback ).toHaveBeenCalledTimes( 9 );
+        expect( results ).toStrictEqual([
+            'string:1_x',
+            'number:1_x',
+            'number:0_x',
+            'number:0_x',
+            'boolean:true_x',
+            'boolean:false_x',
+            'string:true_x',
+            'undef_x',
+            'null_x',
+            'object:1_x'
+        ]);
+    });
+
+    it( 'should support custom thenables for single and chunked callbacks', async () =>
+    {
+        // Arrange
+        const singleCb = vi.fn(( ids: string[]) => ({
+            then( resolve: ( v: Record<string, string> ) => void )
+            {
+                resolve( ids.reduce(( r, id ) => ({ ...r, [id] : `then_${ id }` }), {} as Record<string, string> ));
+            }
+        }));
+
+        const chunkCb = vi.fn(( ids: string[]) => ({
+            then( resolve: ( v: string[]) => void )
+            {
+                resolve( ids.map( id => `chunk_${ id }` ));
+            }
+        }));
+
+        const singleAgg = new Aggregator<string, string>( singleCb as any );
+        const chunkAgg = new Aggregator<string, string>( chunkCb as any, { limit : 2 });
+
+        // Act
+        const [ r1, r2 ] = await Promise.all([
+            singleAgg.execute([ 'a', 'b' ]),
+            chunkAgg.execute([ 'a', 'b', 'c', 'd' ])
+        ]);
+
+        // Assert
+        expect( r1 ).toStrictEqual([ 'then_a', 'then_b' ]);
+        expect( r2 ).toStrictEqual([ 'chunk_a', 'chunk_b', 'chunk_c', 'chunk_d' ]);
+    });
+
+    it( 'should reject cleanly when an async chunk is followed by a synchronous throw', async () =>
+    {
+        // Arrange
+        const err = new Error( 'second chunk boom' );
+        let idx = 0;
+
+        const callback = vi.fn(( ids: string[]) =>
+        {
+            idx++;
+
+            if( idx === 1 )
+            {
+                return Promise.resolve( ids.map( id => `ok_${ id }` ));
+            }
+
+            throw err;
+        });
+
+        const agg = new Aggregator<string, string>( callback, { limit : 2 });
+
+        // Act
+        const result = await agg.execute([ 'a', 'b', 'c', 'd' ]).catch( e => e );
+
+        // Assert
+        expect( result ).toBe( err );
+        expect( callback ).toHaveBeenCalledTimes( 2 );
+    });
+
+    it( 'should maintain keyIndex accurately across multiple concurrent pending batches', async () =>
+    {
+        // Arrange
+        const resolvers: Array<() => void> = [];
+
+        const callback = vi.fn(( ids: string[]) =>
+        {
+            return new Promise<Record<string, string>>( resolve =>
+            {
+                resolvers.push(() =>
+                {
+                    resolve( ids.reduce(( r, id ) => ({ ...r, [id] : `val_${ id }` }), {} as Record<string, string> ));
+                });
+            });
+        });
+
+        const agg = new Aggregator<string, string>( callback );
+
+        // Act
+        const p1 = agg.execute( 'a' );
+
+        await tick();
+
+        const p2 = agg.execute( 'b' );
+
+        await tick();
+
+        // Triggers lazy keyIndex creation (2 pending batches) and hits both unmatched-before-match + duplicates
+        const pSplit = agg.execute([ 'new1', 'a', 'a', 'b', 'new2' ]);
+        const pSingleHit = agg.execute( 'b' );
+
+        await tick();
+
+        // Adds a 3rd pending batch while keyIndex is already active
+        const p3 = agg.execute( 'c' );
+
+        await tick();
+
+        // Piggyback hitting newly indexed 3rd batch
+        const pSingleC = agg.execute( 'c' );
+
+        // Resolve batches one by one down to 1 and 0
+        resolvers.shift()!(); // batch 'a'
+        resolvers.shift()!(); // batch 'b'
+        resolvers.shift()!(); // batch 'new1', 'new2'
+        resolvers.shift()!(); // batch 'c'
+
+        const [ r1, r2, rSplit, rSingleHit, r3, rSingleC ] = await Promise.all([
+            p1, p2, pSplit, pSingleHit, p3, pSingleC
+        ]);
+
+        // Assert
+        expect( callback ).toHaveBeenCalledTimes( 4 );
+        expect( r1 ).toBe( 'val_a' );
+        expect( r2 ).toBe( 'val_b' );
+        expect( rSplit ).toStrictEqual([ 'val_new1', 'val_a', 'val_a', 'val_b', 'val_new2' ]);
+        expect( rSingleHit ).toBe( 'val_b' );
+        expect( r3 ).toBe( 'val_c' );
+        expect( rSingleC ).toBe( 'val_c' );
+    });
+
+    it( 'should handle async null results, chunked extra args, missing array keys, and split piggyback with extra args', async () =>
+    {
+        // Arrange
+        const nullAgg = new Aggregator<string, any>( async () => null as any );
+        const chunkArgAgg = new Aggregator<string, string>(
+            ( ids, prefix: string ) => ids.map( id => `${ prefix }:${ id }` ),
+            { limit : 2 }
+        );
+        const missingAgg = new Aggregator<string, string | undefined>(() => ({ a : 'ok_a' }));
+
+        let resolveFirst!: ( v: Record<string, string> ) => void;
+        const splitArgAgg = new Aggregator<string, string>(( ids, group: string ) =>
+        {
+            if( !resolveFirst )
+            {
+                return new Promise<Record<string, string>>( resolve => { resolveFirst = resolve });
+            }
+
+            return ids.reduce(( r, id ) => ({ ...r, [id] : `${ group }_${ id }` }), {} as Record<string, string> );
+        });
+
+        // Act
+        const pNull = nullAgg.execute( 'a' );
+        const pChunk = chunkArgAgg.execute([ 'a', 'b', 'c' ], 'p' );
+        const pMissing = missingAgg.execute([ 'a', 'missing' ]);
+        const pFirst = splitArgAgg.execute( 'a', 'g1' );
+
+        await tick();
+
+        const pSplit = splitArgAgg.execute([ 'a', 'b' ], 'g1' );
+
+        await tick();
+
+        resolveFirst({ a : 'g1_first_a' });
+
+        const [ rNull, rChunk, rMissing, rFirst, rSplit ] = await Promise.all([
+            pNull, pChunk, pMissing, pFirst, pSplit
+        ]);
+
+        // Assert
+        expect( rNull ).toBeUndefined();
+        expect( rChunk ).toStrictEqual([ 'p:a', 'p:b', 'p:c' ]);
+        expect( rMissing ).toStrictEqual([ 'ok_a', undefined ]);
+        expect( rFirst ).toBe( 'g1_first_a' );
+        expect( rSplit ).toStrictEqual([ 'g1_first_a', 'g1_b' ]);
+    });
 });

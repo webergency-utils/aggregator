@@ -27,6 +27,9 @@
   "files": [
     "dist/**/*"
   ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
@@ -64,6 +67,8 @@
   },
   "overrides": {
     "esbuild": "^0.28.2",
-    "nanoid": "^3.3.18"
+    "minimatch": "^11.0.12",
+    "nanoid": "^3.3.18",
+    "tar": "^8.1.7"
   }
 }

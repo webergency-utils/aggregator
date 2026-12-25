@@ -228,7 +228,7 @@ The signature of the batch resolver function.
 type AggregatorCallback<ID, V> = (
   ids: ID[],
   ...args: any[]
-) => Record<any, V> | V[] | Promise<Record<any, V> | V[]>;
+) => Record<any, V | Error> | (V | Error)[] | Promise<Record<any, V | Error> | (V | Error)[]>;
 ```
 
 * **Behavior**:

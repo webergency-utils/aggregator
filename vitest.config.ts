@@ -5,15 +5,21 @@ export default defineConfig({
         environment : 'node',
         include     : [ 'src/tests/**/*.test.ts' ],
         coverage    : {
-            provider : 'v8',
-            reporter : [ 'text', 'json', 'html' ],
-            include  : [
+            provider   : 'v8',
+            reporter   : [ 'text', 'json', 'html' ],
+            include    : [
                 'src/**/*.ts'
             ],
-            exclude  : [
+            exclude    : [
                 '**/*.test.ts',
                 'src/tests/**'
-            ]
+            ],
+            thresholds : {
+                lines      : 100,
+                statements : 100,
+                functions  : 100,
+                branches   : 95
+            }
         }
     }
 });
